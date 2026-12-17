@@ -27,6 +27,10 @@ alter table ix_grupos add column if not exists coadmin_code text unique;
 alter table ix_grupos add column if not exists tema text not null default 'familia';
 alter table ix_grupos add column if not exists prev_grupo uuid references ix_grupos(id) on delete set null;
 alter table ix_grupos add column if not exists categorias jsonb not null default '[]'::jsonb;
+-- v3.2: 'completo' (sorteo en la app) o 'lista' (sorteo con papelitos; la app solo muestra listas)
+alter table ix_grupos add column if not exists modo text not null default 'completo';
+alter table ix_grupos drop constraint if exists ix_grupos_modo_check;
+alter table ix_grupos add constraint ix_grupos_modo_check check (modo in ('completo','lista'));
 alter table ix_grupos drop constraint if exists ix_grupos_tema_check;
 
 create table if not exists ix_participantes (
@@ -305,7 +309,7 @@ begin
     'coadmin_code', case when principal then g.coadmin_code else null end,
     'grupo', json_build_object('id', g.id, 'nombre', g.nombre, 'monto', g.monto, 'moneda', g.moneda,
              'fecha', g.fecha, 'lugar', g.lugar, 'notas', g.notas, 'sorteado', g.sorteado,
-             'sorteado_at', g.sorteado_at, 'revelado', g.revelado, 'tema', g.tema, 'categorias', g.categorias,
+             'sorteado_at', g.sorteado_at, 'revelado', g.revelado, 'tema', g.tema, 'categorias', g.categorias, 'modo', g.modo,
              'tiene_anterior', exists(select 1 from ix_participantes where grupo_id = g.id and prev_id is not null)),
     'participantes', coalesce((
       select json_agg(json_build_object(
@@ -316,7 +320,9 @@ begin
         'asistencia', p.asistencia, 'asistencia_at', p.asistencia_at, 'voto', p.adivina is not null,
         'abrio', p.abrio_at is not null, 'vio', p.vio_at is not null,
         'deseos', (select count(*) from ix_deseos d where d.participante_id = p.id),
-        'perfil', p.perfil <> '{}'::jsonb, 'responsable_id', p.responsable_id)
+        'perfil', p.perfil <> '{}'::jsonb, 'responsable_id', p.responsable_id,
+        'registro', g.modo = 'lista' and p.asignado_a is not null,
+        'tomado', g.modo = 'lista' and exists(select 1 from ix_participantes t where t.asignado_a = p.id))
         order by p.created_at)
       from ix_participantes p where p.grupo_id = g.id), '[]'::json),
     'exclusiones', coalesce((
@@ -455,6 +461,7 @@ declare
 begin
   g := ix__grupo(p_admin);
   if g.sorteado then raise exception 'El sorteo ya se hizo'; end if;
+  if g.modo = 'lista' then raise exception 'Este intercambio es con papelitos: no se sortea en la app'; end if;
   if (select count(*) from ix_participantes where grupo_id = g.id) < 3 then raise exception 'Se necesitan al menos 3 participantes'; end if;
   for cat in select coalesce(categoria,'') as c, count(*) as total from ix_participantes where grupo_id = g.id group by 1 loop
     if cat.total < 2 then raise exception 'La categoría «%» necesita al menos 2 personas', coalesce(nullif(cat.c,''),'general'); end if;
@@ -535,7 +542,7 @@ returns void language plpgsql security definer set search_path = public as $$
 declare g ix_grupos;
 begin
   g := ix__grupo(p_admin);
-  if not g.sorteado then raise exception 'Primero haz el sorteo'; end if;
+  if not g.sorteado and g.modo <> 'lista' then raise exception 'Primero haz el sorteo'; end if;
   update ix_grupos set revelado = p_revelar where id = g.id;
 end $$;
 
@@ -545,7 +552,7 @@ returns json language plpgsql security definer set search_path = public as $$
 declare g ix_grupos;
 begin
   g := ix__grupo(p_admin);
-  if not g.sorteado then raise exception 'Primero haz el sorteo'; end if;
+  if not g.sorteado and g.modo <> 'lista' then raise exception 'Primero haz el sorteo'; end if;
   if not g.revelado then raise exception 'Activa «Revelar Santas» en el panel para usar la pantalla de TV'; end if;
   return json_build_object('nombre', g.nombre, 'tema', g.tema, 'pares', coalesce((
     select json_agg(json_build_object('id', a.id, 'foto', a.regalo_foto is not null, 'de', a.nombre, 'para', b.nombre,
@@ -580,9 +587,9 @@ returns json language plpgsql security definer set search_path = public as $$
 declare g ix_grupos; ng ix_grupos;
 begin
   g := ix__principal(p_admin);
-  insert into ix_grupos(admin_code, nombre, monto, moneda, lugar, notas, tema, prev_grupo, categorias)
+  insert into ix_grupos(admin_code, nombre, monto, moneda, lugar, notas, tema, prev_grupo, categorias, modo)
   values (ix__secreto(), left(coalesce(nullif(trim(p_nombre),''), g.nombre || ' (nuevo)'),80),
-          g.monto, g.moneda, g.lugar, g.notas, g.tema, g.id, g.categorias)
+          g.monto, g.moneda, g.lugar, g.notas, g.tema, g.id, g.categorias, g.modo)
   returning * into ng;
   insert into ix_participantes(grupo_id, nombre, telefono, token, pin, perfil, prev_id, categoria, idioma, telefono2, es_pareja, avatar)
   select ng.id, p.nombre, p.telefono, ix__secreto(), ix__pin(), p.perfil, p.id, p.categoria, p.idioma, p.telefono2, p.es_pareja, p.avatar
@@ -676,13 +683,13 @@ begin
                where p.grupo_id = me.grupo_id group by p.id, p.nombre having count(*) filter (where a.correcta) > 0
                order by 2 desc limit 10) x), '[]'::json)),
     'grupo', json_build_object('nombre', g.nombre, 'monto', ix__monto(g.id, me.categoria), 'moneda', g.moneda, 'fecha', g.fecha,
-             'lugar', g.lugar, 'notas', g.notas, 'sorteado', g.sorteado, 'revelado', g.revelado, 'tema', g.tema,
+             'lugar', g.lugar, 'notas', g.notas, 'sorteado', g.sorteado, 'revelado', g.revelado, 'tema', g.tema, 'modo', g.modo,
              'total', (select count(*) from ix_participantes where grupo_id = g.id)),
     'mis_deseos', coalesce((select json_agg(json_build_object('id', d.id, 'texto', d.texto, 'link', d.link,
                   'precio', d.precio, 'foto', d.foto, 'prioridad', d.prioridad, 'grupal', d.grupal) order by d.prioridad, d.created_at)
                   from ix_deseos d where d.participante_id = me.id), '[]'::json),
     'amigo', case when amigo.id is null then null else json_build_object(
-              'nombre', amigo.nombre, 'perfil', amigo.perfil, 'avatar', amigo.avatar, 'es_pareja', amigo.es_pareja,
+              'id', amigo.id, 'nombre', amigo.nombre, 'perfil', amigo.perfil, 'avatar', amigo.avatar, 'es_pareja', amigo.es_pareja,
               'deseos', coalesce((select json_agg(json_build_object('id', d.id, 'texto', d.texto, 'link', d.link,
                         'precio', d.precio, 'foto', d.foto, 'prioridad', d.prioridad, 'comprado', d.comprado, 'grupal', d.grupal)
                         order by d.prioridad, d.created_at)
@@ -723,7 +730,13 @@ begin
     'fotos', (select count(*) from ix_fotos f where f.grupo_id = me.grupo_id),
     'a_cargo', coalesce((select json_agg(json_build_object('nombre', c.nombre, 'token', c.token, 'pin', c.pin) order by c.created_at)
               from ix_participantes c where c.responsable_id = me.id), '[]'::json),
-    'responsable', (select r.nombre from ix_participantes r where r.id = me.responsable_id)
+    'responsable', (select r.nombre from ix_participantes r where r.id = me.responsable_id),
+    'tiene_santa', santa.id is not null,
+    'papelitos', case when g.modo <> 'lista' then '[]'::json else coalesce((
+              select json_agg(json_build_object('id', o.id, 'nombre', o.nombre, 'avatar', o.avatar,
+                     'deseos', (select count(*) from ix_deseos d where d.participante_id = o.id),
+                     'tomado', exists(select 1 from ix_participantes t where t.asignado_a = o.id and t.id <> me.id)) order by o.nombre)
+              from ix_participantes o where o.grupo_id = me.grupo_id and o.id <> me.id), '[]'::json) end
   );
 end $$;
 
@@ -1301,10 +1314,11 @@ begin
     raise exception 'Este intercambio ya existe en esta base de datos'; end if;
   if exists (select 1 from ix_participantes p, jsonb_array_elements(p_datos->'participantes') q where p.token = q->>'token') then
     raise exception 'Algunos participantes ya existen en esta base de datos'; end if;
-  insert into ix_grupos(admin_code, nombre, monto, moneda, fecha, lugar, notas, sorteado, sorteado_at, revelado, tema, categorias)
+  insert into ix_grupos(admin_code, nombre, monto, moneda, fecha, lugar, notas, sorteado, sorteado_at, revelado, tema, categorias, modo)
   values (g->>'admin_code', g->>'nombre', nullif(g->>'monto','')::numeric, coalesce(g->>'moneda','MXN'), nullif(g->>'fecha','')::timestamptz,
           g->>'lugar', g->>'notas', coalesce((g->>'sorteado')::boolean,false), nullif(g->>'sorteado_at','')::timestamptz,
-          coalesce((g->>'revelado')::boolean,false), ix__tema(g->>'tema'), coalesce(g->'categorias','[]'::jsonb))
+          coalesce((g->>'revelado')::boolean,false), ix__tema(g->>'tema'), coalesce(g->'categorias','[]'::jsonb),
+          case when g->>'modo' = 'lista' then 'lista' else 'completo' end)
   returning id into nid;
   for x in select * from jsonb_array_elements(p_datos->'participantes') loop
     insert into ix_participantes(grupo_id, nombre, telefono, token, pin, perfil, abrio_at, vio_at, lista_at, asistencia, asistencia_at,
@@ -1549,3 +1563,338 @@ begin
 end $$;
 
 notify pgrst, 'reload schema';
+
+
+-- =====================================================================
+--  v3.2 · MODO «INTERCAMBIO LISTA DE REGALOS» (sorteo con papelitos)
+-- =====================================================================
+-- Cambiar el modo del intercambio. Borra el sorteo / papelitos registrados, mensajes y pistas
+-- (las listas de deseos, la cena, la cooperación, etc. se conservan).
+create or replace function ix_admin_modo(p_admin text, p_modo text)
+returns void language plpgsql security definer set search_path = public as $$
+declare g ix_grupos;
+begin
+  g := ix__grupo(p_admin);
+  if p_modo not in ('completo','lista') then raise exception 'Modo inválido'; end if;
+  if g.modo = p_modo then return; end if;
+  delete from ix_mensajes where giver_id in (select id from ix_participantes where grupo_id = g.id);
+  delete from ix_pistas   where giver_id in (select id from ix_participantes where grupo_id = g.id);
+  update ix_participantes set asignado_a = null, vio_at = null, adivina = null, regalo_foto = null where grupo_id = g.id;
+  update ix_grupos set modo = p_modo, sorteado = false, sorteado_at = null, revelado = false where id = g.id;
+end $$;
+
+-- Ver la lista de cualquier persona (solo en modo lista)
+create or replace function ix_ver_lista(p_token text, p_pin text, p_id uuid)
+returns json language plpgsql security definer set search_path = public as $$
+declare me ix_participantes; g ix_grupos; o ix_participantes;
+begin
+  me := ix__yo(p_token, p_pin);
+  select * into g from ix_grupos where id = me.grupo_id;
+  if g.modo <> 'lista' then raise exception 'Este intercambio usa el sorteo de la app'; end if;
+  select * into o from ix_participantes where id = p_id and grupo_id = me.grupo_id;
+  if o.id is null then raise exception 'Participante no encontrado'; end if;
+  return json_build_object('id', o.id, 'nombre', o.nombre, 'perfil', o.perfil, 'avatar', o.avatar, 'es_pareja', o.es_pareja,
+    'monto', ix__monto(g.id, o.categoria),
+    'mio', me.asignado_a = o.id,
+    'tomado', exists(select 1 from ix_participantes t where t.asignado_a = o.id and t.id <> me.id),
+    'deseos', coalesce((select json_agg(json_build_object('id', d.id, 'texto', d.texto, 'link', d.link, 'precio', d.precio,
+              'foto', d.foto, 'prioridad', d.prioridad, 'grupal', d.grupal) order by d.prioridad, d.created_at)
+              from ix_deseos d where d.participante_id = o.id), '[]'::json));
+end $$;
+
+-- Registrar (o soltar con p_id = null) a quién me tocó en el papelito
+create or replace function ix_papelito(p_token text, p_pin text, p_id uuid)
+returns void language plpgsql security definer set search_path = public as $$
+declare me ix_participantes; g ix_grupos; otro text;
+begin
+  me := ix__yo(p_token, p_pin);
+  select * into g from ix_grupos where id = me.grupo_id;
+  if g.modo <> 'lista' then raise exception 'Este intercambio usa el sorteo de la app'; end if;
+  if g.revelado then raise exception 'Los Santas ya se revelaron'; end if;
+  perform pg_advisory_xact_lock(hashtext('ix_papelito' || g.id::text));
+  if p_id is not null then
+    if p_id = me.id then raise exception 'No puedes registrarte a ti mismo'; end if;
+    if not exists (select 1 from ix_participantes where id = p_id and grupo_id = g.id) then raise exception 'Participante no encontrado'; end if;
+    select o.nombre into otro from ix_participantes t join ix_participantes o on o.id = t.asignado_a
+      where t.asignado_a = p_id and t.id <> me.id limit 1;
+    if otro is not null then
+      raise exception 'Alguien más ya registró a % en su papelito. Si es un error, avísale al organizador.', otro; end if;
+  end if;
+  if me.asignado_a is distinct from p_id then
+    delete from ix_mensajes where giver_id = me.id;
+    delete from ix_pistas where giver_id = me.id;
+    update ix_participantes set regalo_foto = null where id = me.id;
+  end if;
+  update ix_participantes set asignado_a = p_id, vio_at = case when p_id is null then null else now() end where id = me.id;
+end $$;
+
+-- El organizador libera a una persona que alguien registró por error (no se revela quién)
+create or replace function ix_admin_papelito_soltar(p_admin text, p_id uuid)
+returns void language plpgsql security definer set search_path = public as $$
+declare g ix_grupos; quien uuid;
+begin
+  g := ix__grupo(p_admin);
+  select id into quien from ix_participantes where grupo_id = g.id and asignado_a = p_id;
+  if quien is null then return; end if;
+  delete from ix_mensajes where giver_id = quien;
+  delete from ix_pistas where giver_id = quien;
+  update ix_participantes set asignado_a = null, vio_at = null, regalo_foto = null where id = quien;
+end $$;
+
+revoke all on function ix_admin_modo(text,text), ix_ver_lista(text,text,uuid), ix_papelito(text,text,uuid),
+  ix_admin_papelito_soltar(text,uuid) from public;
+grant execute on function ix_admin_modo(text,text), ix_ver_lista(text,text,uuid), ix_papelito(text,text,uuid),
+  ix_admin_papelito_soltar(text,uuid) to anon, authenticated;
+
+-- =====================================================================
+--  v3.4 · ÁRBOL DE REGALITOS
+--  Cada participante decora su árbol; los demás (y quien tenga su link
+--  público) le dejan regalitos con mensaje. Se abren el día del intercambio.
+-- =====================================================================
+alter table ix_participantes add column if not exists arbol jsonb not null default '{}'::jsonb;
+alter table ix_participantes add column if not exists arbol_codigo text unique;
+
+create table if not exists ix_regalitos (
+  id uuid primary key default gen_random_uuid(),
+  grupo_id uuid not null references ix_grupos(id) on delete cascade,
+  para_id uuid not null references ix_participantes(id) on delete cascade,
+  de_id uuid references ix_participantes(id) on delete set null,
+  de_nombre text not null,
+  forma text not null default 'caja',
+  color text not null default '#d62828',
+  liston text not null default '#f4c542',
+  mensaje text not null,
+  publico boolean not null default false,
+  created_at timestamptz not null default now()
+);
+create index if not exists ix_regalitos_para on ix_regalitos(para_id);
+alter table ix_regalitos enable row level security;
+revoke all on ix_regalitos from anon, authenticated;
+
+-- Cuándo se abren: el día del intercambio (hora de México). Sin fecha: el 24 de diciembre.
+create or replace function ix__abre(g ix_grupos) returns timestamptz
+language sql stable as $$
+  select case when g.fecha is not null
+    then (date_trunc('day', g.fecha at time zone 'America/Mexico_City')) at time zone 'America/Mexico_City'
+    else make_timestamptz(extract(year from now() at time zone 'America/Mexico_City')::int, 12, 24, 0, 0, 0, 'America/Mexico_City') end
+$$;
+
+create or replace function ix__arbol_ok(a jsonb) returns jsonb
+language sql immutable as $$
+  select jsonb_build_object(
+    'color',  case when a->>'color'  ~ '^[a-z]{2,12}$' then a->>'color'  else 'clasico' end,
+    'luces',  case when a->>'luces'  ~ '^[a-z]{2,12}$' then a->>'luces'  else 'multi' end,
+    'punta',  case when a->>'punta'  ~ '^[a-z]{2,12}$' then a->>'punta'  else 'estrella' end,
+    'esferas',case when a->>'esferas'~ '^[a-z]{2,12}$' then a->>'esferas' else 'rojas' end,
+    'nieve',  coalesce((a->>'nieve')::boolean, false),
+    'fondo',  case when a->>'fondo'  ~ '^[a-z]{2,12}$' then a->>'fondo'  else 'noche' end)
+$$;
+
+create or replace function ix__regalito_ok(p_forma text, p_color text, p_liston text, p_mensaje text, p_nombre text)
+returns void language plpgsql immutable as $$
+begin
+  if coalesce(p_forma,'') not in ('caja','alta','redonda','bolsa','plana') then raise exception 'Forma inválida'; end if;
+  if coalesce(p_color,'') !~ '^#[0-9a-fA-F]{6}$' or coalesce(p_liston,'') !~ '^#[0-9a-fA-F]{6}$' then raise exception 'Color inválido'; end if;
+  if length(trim(coalesce(p_mensaje,''))) < 2 then raise exception 'Escribe un mensaje'; end if;
+  if length(p_mensaje) > 400 then raise exception 'El mensaje es muy largo (máximo 400 letras)'; end if;
+  if length(trim(coalesce(p_nombre,''))) < 2 then raise exception 'Escribe tu nombre'; end if;
+end $$;
+
+-- Árboles del intercambio (para el participante)
+create or replace function ix_arboles(p_token text, p_pin text)
+returns json language plpgsql security definer set search_path = public as $$
+declare me ix_participantes; g ix_grupos; ab timestamptz;
+begin
+  me := ix__yo(p_token, p_pin);
+  select * into g from ix_grupos where id = me.grupo_id;
+  ab := ix__abre(g);
+  return json_build_object(
+    'abre', ab, 'abierto', now() >= ab,
+    'mio', json_build_object('id', me.id, 'nombre', me.nombre, 'arbol', ix__arbol_ok(me.arbol), 'codigo', me.arbol_codigo,
+       'regalos', coalesce((select json_agg(json_build_object('id', r.id, 'forma', r.forma, 'color', r.color, 'liston', r.liston,
+              'de', case when now() >= ab then r.de_nombre end, 'mensaje', case when now() >= ab then r.mensaje end,
+              'publico', r.publico) order by r.created_at) from ix_regalitos r where r.para_id = me.id), '[]'::json)),
+    'otros', coalesce((select json_agg(json_build_object('id', o.id, 'nombre', o.nombre, 'avatar', o.avatar, 'arbol', ix__arbol_ok(o.arbol),
+       'regalos', coalesce((select json_agg(json_build_object('forma', r.forma, 'color', r.color, 'liston', r.liston,
+              'mio', r.de_id = me.id) order by r.created_at) from ix_regalitos r where r.para_id = o.id), '[]'::json))
+       order by o.nombre) from ix_participantes o where o.grupo_id = me.grupo_id and o.id <> me.id), '[]'::json));
+end $$;
+
+create or replace function ix_arbol_guardar(p_token text, p_pin text, p_arbol jsonb)
+returns void language plpgsql security definer set search_path = public as $$
+declare me ix_participantes;
+begin
+  me := ix__yo(p_token, p_pin);
+  update ix_participantes set arbol = ix__arbol_ok(p_arbol) where id = me.id;
+end $$;
+
+create or replace function ix_regalito_dejar(p_token text, p_pin text, p_para uuid, p_forma text, p_color text, p_liston text, p_mensaje text)
+returns void language plpgsql security definer set search_path = public as $$
+declare me ix_participantes;
+begin
+  me := ix__yo(p_token, p_pin);
+  if p_para = me.id then raise exception 'No puedes dejarte un regalito a ti mismo'; end if;
+  if not exists (select 1 from ix_participantes where id = p_para and grupo_id = me.grupo_id) then raise exception 'Participante no encontrado'; end if;
+  perform ix__regalito_ok(p_forma, p_color, p_liston, p_mensaje, me.nombre);
+  if (select count(*) from ix_regalitos where para_id = p_para and de_id = me.id) >= 3 then raise exception 'Ya le dejaste 3 regalitos a esta persona'; end if;
+  if (select count(*) from ix_regalitos where para_id = p_para) >= 150 then raise exception 'Este árbol ya está lleno de regalos'; end if;
+  insert into ix_regalitos(grupo_id, para_id, de_id, de_nombre, forma, color, liston, mensaje)
+  values (me.grupo_id, p_para, me.id, me.nombre, p_forma, p_color, p_liston, trim(p_mensaje));
+end $$;
+
+-- Link público del árbol
+create or replace function ix_arbol_link(p_token text, p_pin text)
+returns text language plpgsql security definer set search_path = public as $$
+declare me ix_participantes; c text;
+begin
+  me := ix__yo(p_token, p_pin);
+  if me.arbol_codigo is not null then return me.arbol_codigo; end if;
+  loop
+    c := substr(md5(random()::text || clock_timestamp()::text || me.id::text), 1, 10);
+    exit when not exists (select 1 from ix_participantes where arbol_codigo = c);
+  end loop;
+  update ix_participantes set arbol_codigo = c where id = me.id;
+  return c;
+end $$;
+
+create or replace function ix_arbol_publico(p_codigo text)
+returns json language plpgsql security definer set search_path = public as $$
+declare o ix_participantes; g ix_grupos; ab timestamptz;
+begin
+  select * into o from ix_participantes where arbol_codigo = p_codigo;
+  if o.id is null then raise exception 'Este árbol no existe'; end if;
+  select * into g from ix_grupos where id = o.grupo_id; ab := ix__abre(g);
+  return json_build_object('nombre', o.nombre, 'avatar', o.avatar, 'arbol', ix__arbol_ok(o.arbol), 'tema', g.tema,
+    'abre', ab, 'abierto', now() >= ab,
+    'regalos', coalesce((select json_agg(json_build_object('forma', r.forma, 'color', r.color, 'liston', r.liston) order by r.created_at)
+               from ix_regalitos r where r.para_id = o.id), '[]'::json));
+end $$;
+
+create or replace function ix_regalito_publico(p_codigo text, p_nombre text, p_forma text, p_color text, p_liston text, p_mensaje text)
+returns void language plpgsql security definer set search_path = public as $$
+declare o ix_participantes;
+begin
+  select * into o from ix_participantes where arbol_codigo = p_codigo;
+  if o.id is null then raise exception 'Este árbol no existe'; end if;
+  perform ix__regalito_ok(p_forma, p_color, p_liston, p_mensaje, p_nombre);
+  if (select count(*) from ix_regalitos where para_id = o.id) >= 150 then raise exception 'Este árbol ya está lleno de regalos'; end if;
+  if (select count(*) from ix_regalitos where para_id = o.id and publico and created_at > now() - interval '1 minute') >= 5 then
+    raise exception 'Espera un momento e inténtalo de nuevo'; end if;
+  insert into ix_regalitos(grupo_id, para_id, de_nombre, forma, color, liston, mensaje, publico)
+  values (o.grupo_id, o.id, left(trim(p_nombre), 40), p_forma, p_color, p_liston, trim(p_mensaje), true);
+end $$;
+
+-- Pantalla de TV: modo «Árboles»
+create or replace function ix_tv_arboles(p_admin text)
+returns json language plpgsql security definer set search_path = public as $$
+declare g ix_grupos; ab timestamptz;
+begin
+  g := ix__grupo(p_admin); ab := ix__abre(g);
+  return json_build_object('abre', ab, 'abierto', now() >= ab,
+    'arboles', coalesce((select json_agg(json_build_object('nombre', o.nombre, 'avatar', o.avatar, 'arbol', ix__arbol_ok(o.arbol),
+       'regalos', coalesce((select json_agg(json_build_object('forma', r.forma, 'color', r.color, 'liston', r.liston,
+              'de', case when now() >= ab then r.de_nombre end, 'mensaje', case when now() >= ab then r.mensaje end) order by r.created_at)
+              from ix_regalitos r where r.para_id = o.id), '[]'::json)) order by o.nombre)
+       from ix_participantes o where o.grupo_id = g.id), '[]'::json));
+end $$;
+
+revoke all on function ix_arboles(text,text), ix_arbol_guardar(text,text,jsonb),
+  ix_regalito_dejar(text,text,uuid,text,text,text,text), ix_arbol_link(text,text), ix_arbol_publico(text),
+  ix_regalito_publico(text,text,text,text,text,text), ix_tv_arboles(text) from public;
+grant execute on function ix_arboles(text,text), ix_arbol_guardar(text,text,jsonb),
+  ix_regalito_dejar(text,text,uuid,text,text,text,text), ix_arbol_link(text,text), ix_arbol_publico(text),
+  ix_regalito_publico(text,text,text,text,text,text), ix_tv_arboles(text) to anon, authenticated;
+
+-- =====================================================================
+--  v3.5 · JUEGOS PARA LA TV
+--  Encuesta «¡La familia dijo!», lotería navideña, «¿Quién dijo esto?»
+--  y charadas/dibujos con reloj.
+-- =====================================================================
+-- Preguntas de la encuesta del grupo: null = usar las preguntas de ejemplo de la app
+alter table ix_grupos add column if not exists encuesta jsonb;
+-- Palabra secreta de charadas/dibujos que el celular del que actúa puede ver
+alter table ix_grupos add column if not exists juego jsonb not null default '{}'::jsonb;
+
+create table if not exists ix_encuesta_resp (
+  participante_id uuid not null references ix_participantes(id) on delete cascade,
+  qid text not null,
+  texto text not null,
+  created_at timestamptz not null default now(),
+  primary key (participante_id, qid)
+);
+alter table ix_encuesta_resp enable row level security;
+revoke all on ix_encuesta_resp from anon, authenticated;
+
+create or replace function ix_admin_encuesta(p_admin text, p_preguntas jsonb)
+returns void language plpgsql security definer set search_path = public as $$
+declare g ix_grupos;
+begin
+  g := ix__grupo(p_admin);
+  if p_preguntas is not null and (jsonb_typeof(p_preguntas) <> 'array' or jsonb_array_length(p_preguntas) > 20) then raise exception 'Máximo 20 preguntas'; end if;
+  update ix_grupos set encuesta = p_preguntas where id = g.id;
+end $$;
+
+-- Lo que ve el participante: preguntas (null = las de ejemplo) y sus respuestas
+create or replace function ix_encuesta(p_token text, p_pin text)
+returns json language plpgsql security definer set search_path = public as $$
+declare me ix_participantes; g ix_grupos;
+begin
+  me := ix__yo(p_token, p_pin); select * into g from ix_grupos where id = me.grupo_id;
+  return json_build_object('preguntas', g.encuesta,
+    'mias', coalesce((select json_object_agg(qid, texto) from ix_encuesta_resp where participante_id = me.id), '{}'::json));
+end $$;
+
+create or replace function ix_encuesta_responder(p_token text, p_pin text, p_resp jsonb)
+returns void language plpgsql security definer set search_path = public as $$
+declare me ix_participantes; k text; v text;
+begin
+  me := ix__yo(p_token, p_pin);
+  if jsonb_typeof(p_resp) <> 'object' then raise exception 'Datos inválidos'; end if;
+  for k, v in select key, value from jsonb_each_text(p_resp) loop
+    if length(k) > 40 then continue; end if;
+    if coalesce(trim(v), '') = '' then delete from ix_encuesta_resp where participante_id = me.id and qid = k;
+    else insert into ix_encuesta_resp(participante_id, qid, texto) values (me.id, k, left(trim(v), 60))
+         on conflict (participante_id, qid) do update set texto = excluded.texto, created_at = now(); end if;
+  end loop;
+end $$;
+
+-- Para la TV y el panel: todas las respuestas (sin nombres)
+create or replace function ix_tv_juegos(p_admin text)
+returns json language plpgsql security definer set search_path = public as $$
+declare g ix_grupos;
+begin
+  g := ix__grupo(p_admin);
+  return json_build_object('encuesta', g.encuesta,
+    'respuestas', coalesce((select json_object_agg(qid, arr) from (
+        select r.qid, json_agg(r.texto) arr from ix_encuesta_resp r join ix_participantes p on p.id = r.participante_id
+        where p.grupo_id = g.id group by r.qid) x), '{}'::json),
+    'contestaron', (select count(distinct r.participante_id) from ix_encuesta_resp r join ix_participantes p on p.id = r.participante_id where p.grupo_id = g.id),
+    'pistas', coalesce((select json_agg(json_build_object('nombre', p.nombre, 'avatar', p.avatar, 'perfil', p.perfil,
+        'deseos', coalesce((select json_agg(d.texto) from ix_deseos d where d.participante_id = p.id), '[]'::json)))
+        from ix_participantes p where p.grupo_id = g.id), '[]'::json));
+end $$;
+
+create or replace function ix_admin_juego(p_admin text, p_juego jsonb)
+returns void language plpgsql security definer set search_path = public as $$
+declare g ix_grupos;
+begin
+  g := ix__grupo(p_admin);
+  update ix_grupos set juego = coalesce(p_juego, '{}'::jsonb) || jsonb_build_object('at', now()) where id = g.id;
+end $$;
+
+-- El celular del que actúa/dibuja ve la palabra secreta (vigente 10 min)
+create or replace function ix_juego_ver(p_token text, p_pin text)
+returns json language plpgsql security definer set search_path = public as $$
+declare me ix_participantes; g ix_grupos;
+begin
+  me := ix__yo(p_token, p_pin); select * into g from ix_grupos where id = me.grupo_id;
+  if g.juego ? 'palabra' and (g.juego->>'at')::timestamptz > now() - interval '10 minutes' then
+    return json_build_object('palabra', g.juego->>'palabra', 'modo', g.juego->>'modo', 'equipo', g.juego->>'equipo');
+  end if;
+  return json_build_object('palabra', null);
+end $$;
+
+revoke all on function ix_admin_encuesta(text,jsonb), ix_encuesta(text,text), ix_encuesta_responder(text,text,jsonb),
+  ix_tv_juegos(text), ix_admin_juego(text,jsonb), ix_juego_ver(text,text) from public;
+grant execute on function ix_admin_encuesta(text,jsonb), ix_encuesta(text,text), ix_encuesta_responder(text,text,jsonb),
+  ix_tv_juegos(text), ix_admin_juego(text,jsonb), ix_juego_ver(text,text) to anon, authenticated;
